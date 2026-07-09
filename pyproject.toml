@@ -8,6 +8,7 @@ dependencies = [
     "platformdirs>=4.10.0",
     "requests>=2.34.2",
     "requests-oauthlib>=2.0.0",
+    "rich>=15.0.0",
     "tomlkit>=0.15.0",
     "typer>=0.26.8",
 ]
