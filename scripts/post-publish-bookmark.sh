@@ -15,7 +15,7 @@
 #   2. BookmarkComment / BookmarkTags が無ければデフォルト生成:
 #      - Comment: "<Title> を書きました☆" または汎用文
 #      - Tags:    付けない
-#   3. hatenabookmark add を実行
+#   3. hatenabookmark add を実行（`uv tool install` で PATH にあれば直接呼べる）
 #
 # 終了コード:
 #   0: 成功
@@ -24,9 +24,6 @@
 #   3: ブックマーク API 失敗（hatenabookmark が出した exit code をそのまま伝搬）
 
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HATENABOOKMARK_DIR="$(dirname "$SCRIPT_DIR")"
 
 # ─────────────────────────── 入力検証 ───────────────────────────
 if [ $# -ne 1 ]; then
@@ -118,8 +115,14 @@ echo "━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
 # ─────────────────────── ブックマーク実行 ───────────────────────
-cd "$HATENABOOKMARK_DIR"
-uv run hatenabookmark add "${ADD_ARGS[@]}"
+# グローバルにインストールされた hatenabookmark を使う（`uv tool install ~/projects/hatenabookmark` で配置）
+if ! command -v hatenabookmark >/dev/null 2>&1; then
+    echo "Error: hatenabookmark が PATH に見つかりません。" >&2
+    echo "  インストール: uv tool install ~/projects/hatenabookmark" >&2
+    exit 1
+fi
+
+hatenabookmark add "${ADD_ARGS[@]}"
 HATENA_EXIT=$?
 
 if [ "$HATENA_EXIT" -eq 0 ]; then
@@ -129,7 +132,7 @@ else
     echo "" >&2
     echo "✗ ブクマ登録失敗 (exit code: $HATENA_EXIT)" >&2
     echo "  ※ 公開は取り消せないので、URL はそのまま公開されています" >&2
-    echo "  ※ 手動で再試行: cd $HATENABOOKMARK_DIR && uv run hatenabookmark add $URL ..." >&2
+    echo "  ※ 手動で再試行: hatenabookmark add $URL ..." >&2
 fi
 
 exit "$HATENA_EXIT"
