@@ -7,7 +7,6 @@ import responses
 
 from hatenabookmark.api import (
     BASE_URL,
-    AlreadyBookmarkedError,
     APIError,
     NotAuthenticatedError,
     add_bookmark,
@@ -32,7 +31,7 @@ def _cfg(tmp_path) -> Config:
     )
 
 
-# ---------- public endpoints ----------
+# ---------- entry endpoint (OAuth-gated in the new API) ----------
 
 
 @responses.activate
@@ -49,17 +48,19 @@ def test_get_entry_success(tmp_path) -> None:
         json=body,
         status=200,
     )
-    out = get_entry("https://example.com", UA)
+    cfg = _cfg(tmp_path)
+    out = get_entry(cfg, "https://example.com")
     assert out == body
-    # Public endpoint should not require auth
-    assert "Authorization" not in responses.calls[0].request.headers
+    # The new API requires OAuth even for the entry endpoint.
+    assert "Authorization" in responses.calls[0].request.headers
 
 
 @responses.activate
 def test_get_entry_404_raises(tmp_path) -> None:
     responses.add(responses.GET, f"{BASE_URL}/entry", status=404, body="not found")
+    cfg = _cfg(tmp_path)
     with pytest.raises(APIError, match="HTTP 404"):
-        get_entry("https://example.com", UA)
+        get_entry(cfg, "https://example.com")
 
 
 @responses.activate
@@ -70,17 +71,27 @@ def test_get_counts_success(tmp_path) -> None:
     }
     responses.add(
         responses.GET,
-        f"{BASE_URL}/counts",
+        "https://bookmark.hatenaapis.com/count/entries",
         json=body,
         status=200,
     )
     out = get_counts(["https://example.com/a", "https://example.com/b"], UA)
     assert out == body
+    # /count/entries expects repeated `url` query parameters
+    request_url = responses.calls[0].request.url
+    assert "url=https%3A%2F%2Fexample.com%2Fa" in request_url
+    assert "url=https%3A%2F%2Fexample.com%2Fb" in request_url
 
 
 def test_get_counts_empty_returns_empty(tmp_path) -> None:
     # No HTTP call should be made for an empty input
     assert get_counts([], UA) == {}
+
+
+def test_get_counts_too_many_urls_raises(tmp_path) -> None:
+    urls = [f"https://example.com/{i}" for i in range(51)]
+    with pytest.raises(ValueError, match="Too many URLs"):
+        get_counts(urls, UA)
 
 
 # ---------- auth-required endpoints ----------
@@ -94,9 +105,11 @@ def test_add_bookmark_not_authenticated(tmp_path) -> None:
 
 @responses.activate
 def test_add_bookmark_success(tmp_path) -> None:
+    # The new API returns 201 on create and 200 on update; both are
+    # accepted as success. Use 201 here to mirror the previous test.
     responses.add(
         responses.POST,
-        f"{BASE_URL}/entries",
+        f"{BASE_URL}/my/bookmark",
         json={"permalink": "https://b.hatena.ne.jp/entry/example.com"},
         status=201,
     )
@@ -108,25 +121,36 @@ def test_add_bookmark_success(tmp_path) -> None:
         tags=["tech", "python"],
     )
     assert out["permalink"].startswith("https://")
-    # Verify the form body
-    body = responses.calls[0].request.body
-    assert b"url=https%3A%2F%2Fexample.com" in body or b"url=https://example.com" in body
-    assert b"comment=hello" in body
-    assert b"tags=tech%2Cpython" in body or b"tags=tech,python" in body
+    # The new API takes parameters as URL query string, NOT a form body.
+    request_url = responses.calls[0].request.url
+    assert (
+        "url=https%3A%2F%2Fexample.com" in request_url
+        or "url=https://example.com" in request_url
+    )
+    assert "comment=hello" in request_url
+    # Tags must be sent as multiple repeated `tags` query parameters,
+    # NOT a single comma-separated value, otherwise the API stores them
+    # as one tag. Verify each tag appears as its own `tags=...` param.
+    assert "tags=tech" in request_url
+    assert "tags=python" in request_url
+    assert "tags=tech%2Cpython" not in request_url
+    assert "tags=tech,python" not in request_url
 
 
 @responses.activate
-def test_add_bookmark_409_raises_already(tmp_path) -> None:
+def test_add_bookmark_update_returns_200(tmp_path) -> None:
+    """The new API returns 200 (not 409) when the URL is already bookmarked;
+    it simply updates the existing entry.
+    """
     responses.add(
         responses.POST,
-        f"{BASE_URL}/entries",
-        status=409,
-        body="conflict",
+        f"{BASE_URL}/my/bookmark",
+        json={"permalink": "https://b.hatena.ne.jp/entry/example.com"},
+        status=200,
     )
     cfg = _cfg(tmp_path)
-    with pytest.raises(AlreadyBookmarkedError) as excinfo:
-        add_bookmark(cfg, "https://example.com")
-    assert excinfo.value.status_code == 409
+    out = add_bookmark(cfg, "https://example.com", comment="updated")
+    assert out["permalink"].startswith("https://")
 
 
 @responses.activate
@@ -137,39 +161,18 @@ def test_add_bookmark_too_many_tags(tmp_path) -> None:
 
 
 @responses.activate
-def test_list_bookmarks_success(tmp_path) -> None:
-    body = [
-        {
-            "url": "https://example.com",
-            "title": "Example",
-            "count": 10,
-            "tags": ["tech"],
-        }
-    ]
-    responses.add(
-        responses.GET,
-        f"{BASE_URL}/entries",
-        json=body,
-        status=200,
-    )
+def test_list_bookmarks_raises_not_implemented(tmp_path) -> None:
+    """The new Hatena Bookmark API has no list-all-bookmarks endpoint,
+    so list_bookmarks() must raise NotImplementedError unconditionally.
+    """
     cfg = _cfg(tmp_path)
-    items = list_bookmarks(cfg, tag="tech", limit=5)
-    assert items == body
-    assert "tag=tech" in responses.calls[0].request.url
-    assert "limit=5" in responses.calls[0].request.url
-
-
-def test_list_bookmarks_limit_bounds(tmp_path) -> None:
-    cfg = _cfg(tmp_path)
-    with pytest.raises(ValueError):
-        list_bookmarks(cfg, limit=0)
-    with pytest.raises(ValueError):
-        list_bookmarks(cfg, limit=200)
+    with pytest.raises(NotImplementedError, match="not supported by the new Hatena Bookmark API"):
+        list_bookmarks(cfg, tag="tech", limit=5)
 
 
 @responses.activate
 def test_delete_bookmark_success(tmp_path) -> None:
-    responses.add(responses.DELETE, f"{BASE_URL}/entries", status=200)
+    responses.add(responses.DELETE, f"{BASE_URL}/my/bookmark", status=204)
     cfg = _cfg(tmp_path)
     delete_bookmark(cfg, "https://example.com")
     assert "url=https" in responses.calls[0].request.url
@@ -177,7 +180,7 @@ def test_delete_bookmark_success(tmp_path) -> None:
 
 @responses.activate
 def test_delete_bookmark_404_raises(tmp_path) -> None:
-    responses.add(responses.DELETE, f"{BASE_URL}/entries", status=404)
+    responses.add(responses.DELETE, f"{BASE_URL}/my/bookmark", status=404)
     cfg = _cfg(tmp_path)
     with pytest.raises(APIError, match="not found"):
         delete_bookmark(cfg, "https://example.com")

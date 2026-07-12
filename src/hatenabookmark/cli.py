@@ -3,11 +3,14 @@
 Subcommands:
   auth      OAuth 1.0a authentication setup
   add       Add or update a bookmark
-  list      List your bookmarks
   get       Get information about a bookmark
   delete    Delete a bookmark
   config    Manage configuration
   version   Show version
+
+NOTE: a `list` subcommand is no longer provided because the new
+Hatena Bookmark API at https://bookmark.hatenaapis.com has no
+list-all-bookmarks endpoint. Use `get <url>` for individual URLs.
 """
 
 from __future__ import annotations
@@ -26,8 +29,8 @@ from hatenabookmark.api import (
     NotAuthenticatedError,
     add_bookmark,
     delete_bookmark,
+    get_counts,
     get_entry,
-    list_bookmarks,
 )
 from hatenabookmark.auth import (
     AuthenticationError,
@@ -214,54 +217,39 @@ def add(
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-@app.command("list")
-def list_bookmarks_cmd(
-    tag: str | None = typer.Option(None, "--tag", "-t", help="Filter by tag"),
-    limit: int = typer.Option(
-        20, "--limit", "-n", help="Maximum number of bookmarks", min=1, max=100
-    ),
-    json_output: bool = typer.Option(False, "--json", help="Output raw JSON instead of a table"),
+@app.command()
+def counts(
+    urls: list[str] = typer.Argument(..., help="URLs to look up (max 50 per call)"),  # noqa: B008
 ) -> None:
-    """List your bookmarks."""
+    """Get bookmark counts for one or more URLs (public endpoint, no auth).
+
+    Calls https://bookmark.hatenaapis.com/count/entries with up to 50 URLs.
+    Returns a JSON object mapping each URL to its bookmark count.
+    """
     config = Config.load()
     try:
-        items = list_bookmarks(config, tag=tag, limit=limit)
-    except NotAuthenticatedError as exc:
+        result = get_counts(urls, config.user_agent)
+    except ValueError as exc:
         _exit_with_error(str(exc))
     except APIError as exc:
         _exit_with_error(str(exc))
-
-    if json_output:
-        typer.echo(json.dumps(items, ensure_ascii=False, indent=2))
-        return
-
-    if not items:
-        typer.echo("(no bookmarks)")
-        return
-
-    table = Table(title=f"Bookmarks ({len(items)})")
-    table.add_column("Title", style="bold", overflow="fold")
-    table.add_column("URL", overflow="fold")
-    table.add_column("Count", justify="right")
-    table.add_column("Tags")
-    for item in items:
-        table.add_row(
-            item.get("title", ""),
-            item.get("url", ""),
-            str(item.get("count", "")),
-            ", ".join(item.get("tags", []) or []),
-        )
-    console.print(table)
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 @app.command()
 def get(
     url: str = typer.Argument(..., help="URL to look up"),
 ) -> None:
-    """Get bookmark information for a URL (public endpoint, no auth required)."""
+    """Get bookmark information for a URL.
+
+    The new Hatena Bookmark API requires OAuth (read_public scope) for
+    this endpoint, so `auth setup` must have been run first.
+    """
     config = Config.load()
     try:
-        data = get_entry(url, config.user_agent)
+        data = get_entry(config, url)
+    except NotAuthenticatedError as exc:
+        _exit_with_error(str(exc))
     except APIError as exc:
         _exit_with_error(str(exc))
     typer.echo(json.dumps(data, ensure_ascii=False, indent=2))

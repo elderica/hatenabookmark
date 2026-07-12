@@ -29,6 +29,12 @@ ACCESS_TOKEN_URL = "https://www.hatena.ne.jp/oauth/token"
 # authorization page rather than redirected to a local server.
 OAUTH_CALLBACK = "oob"
 
+# Scopes required by the new REST API at bookmark.hatenaapis.com.
+# `read_public` is required for GET /my/bookmark and GET /entry.
+# `write_public` is required for POST/DELETE /my/bookmark.
+# `read_private` / `write_private` would be needed for private bookmarks.
+OAUTH_SCOPES = "read_public,write_public"
+
 
 @dataclass
 class OAuthToken:
@@ -73,7 +79,15 @@ def get_request_token(
     if user_agent:
         session.headers["User-Agent"] = user_agent
     try:
-        resp = session.post(REQUEST_TOKEN_URL, timeout=timeout)
+        # The new API requires explicit scopes. Pass them as a query
+        # parameter on the request token endpoint, otherwise the resulting
+        # access token will have zero scopes and the API will reject all
+        # calls with 403 "scope is required".
+        resp = session.post(
+            REQUEST_TOKEN_URL,
+            params={"scope": OAUTH_SCOPES},
+            timeout=timeout,
+        )
     except Exception as exc:  # network errors etc.
         raise AuthenticationError(f"Request token request failed: {exc}") from exc
     if resp.status_code != 200:

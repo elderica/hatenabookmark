@@ -1,13 +1,16 @@
 """Client for the Hatena Bookmark REST API.
 
-Public endpoints (no auth):
-  GET /api/v1/entry     -> info for a single URL
-  GET /api/v1/counts    -> bookmark counts for many URLs
+All endpoints now require OAuth 1.0a (read_public / write_public scope).
 
 Authenticated endpoints (OAuth 1.0a):
-  GET    /api/v1/entries     -> list the user's bookmarks
-  POST   /api/v1/entries     -> add or update a bookmark
-  DELETE /api/v1/entries     -> delete a bookmark
+  GET    /rest/1/my/bookmark?url=...   -> get a bookmark (per URL)
+  POST   /rest/1/my/bookmark           -> add or update a bookmark
+  DELETE /rest/1/my/bookmark?url=...   -> delete a bookmark
+  GET    /rest/1/entry?url=...         -> public entry info (OAuth-gated)
+
+NOTE: the new API has no list-all-bookmarks endpoint. Calling
+`list_bookmarks()` will raise NotImplementedError. There is no
+replacement at this time; use `get` for individual URLs.
 
 Reference: https://developer.hatena.ne.jp/ja/documents/bookmark/apis/rest/
 """
@@ -22,11 +25,18 @@ from requests_oauthlib import OAuth1Session
 from .auth import make_authenticated_session
 from .config import Config
 
-BASE_URL = "https://bookmark.hatena.ne.jp/api/v1"
+BASE_URL = "https://bookmark.hatenaapis.com/rest/1"
+# The bookmark-count endpoints live at a different path prefix
+# (`/count/...`, NOT under `/rest/1/`) and are public (no OAuth, no
+# scope required). Documented at
+# https://developer.hatena.ne.jp/ja/documents/bookmark/apis/getcount
+COUNTS_BASE_URL = "https://bookmark.hatenaapis.com/count"
 DEFAULT_TIMEOUT = 30.0
 
 # Hatena limits tags to 10 per bookmark.
 MAX_TAGS = 10
+# The /count/entries endpoint accepts at most 50 URLs per request.
+MAX_COUNTS_URLS = 50
 
 
 class APIError(RuntimeError):
@@ -42,9 +52,11 @@ class NotAuthenticatedError(APIError):
 
 
 class AlreadyBookmarkedError(APIError):
-    """Raised on POST /entries when the user has already bookmarked the URL.
+    """Reserved for future use; the new API does not return 409.
 
-    Status 409 is the documented "Conflict" response.
+    Kept as an empty stub for backwards compatibility with code that
+    imports the symbol. The new API's POST /my/bookmark simply updates
+    the existing bookmark instead of returning a conflict.
     """
 
     def __init__(self, url: str) -> None:
@@ -52,15 +64,19 @@ class AlreadyBookmarkedError(APIError):
         self.url = url
 
 
-# ---------- public (unauthenticated) endpoints ----------
+# ---------- public-ish endpoints (now require OAuth in the new API) ----------
 
 
-def get_entry(url: str, user_agent: str) -> dict[str, Any]:
-    """Get bookmark count + tags for a single URL (public endpoint)."""
-    resp = requests.get(
+def get_entry(config: Config, url: str) -> dict[str, Any]:
+    """Get bookmark count + tags for a single URL.
+
+    In the new API this endpoint is OAuth-gated (read_public scope required),
+    so we use the authenticated session.
+    """
+    session = _auth_session(config)
+    resp = session.get(
         f"{BASE_URL}/entry",
         params={"url": url},
-        headers={"User-Agent": user_agent},
         timeout=DEFAULT_TIMEOUT,
     )
     if resp.status_code != 200:
@@ -72,22 +88,28 @@ def get_entry(url: str, user_agent: str) -> dict[str, Any]:
 
 
 def get_counts(urls: list[str], user_agent: str) -> dict[str, int]:
-    """Get bookmark counts for many URLs (public endpoint).
+    """Get bookmark counts for many URLs.
 
-    Returns a mapping of URL -> bookmark count.
+    Public endpoint at https://bookmark.hatenaapis.com/count/entries;
+    no OAuth required. Returns a mapping of URL -> bookmark count.
+    Max 50 URLs per request; 414 Request-URI Too Large if exceeded.
+    Marked as an experimental API by Hatena, so behaviour may change
+    or break without notice.
     """
     if not urls:
         return {}
-    # /counts expects repeated `url` query parameters, not a comma list.
+    if len(urls) > MAX_COUNTS_URLS:
+        raise ValueError(f"Too many URLs: {len(urls)} (max {MAX_COUNTS_URLS})")
+    # /count/entries expects repeated `url` query parameters.
     resp = requests.get(
-        f"{BASE_URL}/counts",
+        f"{COUNTS_BASE_URL}/entries",
         params=[("url", u) for u in urls],
         headers={"User-Agent": user_agent},
         timeout=DEFAULT_TIMEOUT,
     )
     if resp.status_code != 200:
         raise APIError(
-            f"GET /counts failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
+            f"GET /count/entries failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
             status_code=resp.status_code,
         )
     return resp.json()
@@ -125,30 +147,40 @@ def add_bookmark(
     private: bool | None = None,
     post_twitter: bool | None = None,
 ) -> dict[str, Any]:
-    """Add or update a bookmark for the authenticated user."""
+    """Add or update a bookmark for the authenticated user.
+
+    The new API uses query parameters (NOT form-encoded body) for POST.
+    The endpoint returns the bookmark object on both create and update;
+    there is no 409 conflict in the new API. Tags must be sent as
+    multiple `tags` query parameters (tags=a&tags=b), not a single
+    comma-separated value, otherwise the API stores them as one tag.
+    """
     session = _auth_session(config)
-    data: dict[str, str] = {"url": url}
+    # Build a list of (key, value) tuples so we can repeat the `tags`
+    # key once per tag (the requests library turns a list value for a
+    # single key into repeated query params, but the explicit form is
+    # clearer and easier to assert in tests).
+    params: list[tuple[str, str]] = [("url", url)]
     if comment is not None:
-        data["comment"] = comment
+        params.append(("comment", comment))
     if tags is not None:
         if len(tags) > MAX_TAGS:
             raise ValueError(f"Too many tags: {len(tags)} (max {MAX_TAGS})")
-        data["tags"] = ",".join(tags)
+        for t in tags:
+            params.append(("tags", t))
     if private is not None:
-        data["private"] = "1" if private else ""
+        params.append(("private", "1" if private else ""))
     if post_twitter is not None:
-        data["post_twitter"] = "1" if post_twitter else ""
+        params.append(("post_twitter", "1" if post_twitter else ""))
 
     resp = session.post(
-        f"{BASE_URL}/entries",
-        data=data,
+        f"{BASE_URL}/my/bookmark",
+        params=params,
         timeout=DEFAULT_TIMEOUT,
     )
-    if resp.status_code == 409:
-        raise AlreadyBookmarkedError(url)
     if not (200 <= resp.status_code < 300):
         raise APIError(
-            f"POST /entries failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
+            f"POST /my/bookmark failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
             status_code=resp.status_code,
         )
     return resp.json() if resp.text else {}
@@ -163,32 +195,29 @@ def list_bookmarks(
 ) -> list[dict[str, Any]]:
     """List the authenticated user's bookmarks.
 
-    `tag` filters by tag, `limit` caps results (1-100), `offset` paginates.
+    DEPRECATED: the new REST API at bookmark.hatenaapis.com has no
+    list-all-bookmarks endpoint. GET /my/bookmark requires a `url`
+    parameter; without it the API returns HTTP 400. Use `get` for
+    individual URLs. Kept as a stub for backwards compatibility so
+    older scripts that import the symbol do not break; calling it
+    will raise NotImplementedError.
     """
-    if not 1 <= limit <= 100:
-        raise ValueError(f"limit must be 1..100, got {limit}")
-    session = _auth_session(config)
-    params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
-    if tag:
-        params["tag"] = tag
-    resp = session.get(
-        f"{BASE_URL}/entries",
-        params=params,
-        timeout=DEFAULT_TIMEOUT,
+    raise NotImplementedError(
+        "list_bookmarks is not supported by the new Hatena Bookmark API "
+        "(https://bookmark.hatenaapis.com/rest/1). The endpoint requires a "
+        "`url` parameter and there is no documented list-all-bookmarks "
+        "operation. Use `hatenabookmark get <url>` for individual URLs."
     )
-    if not (200 <= resp.status_code < 300):
-        raise APIError(
-            f"GET /entries failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
-            status_code=resp.status_code,
-        )
-    return resp.json()
 
 
 def delete_bookmark(config: Config, url: str) -> None:
-    """Delete a bookmark by URL."""
+    """Delete a bookmark by URL.
+
+    The new API returns 204 No Content on successful delete.
+    """
     session = _auth_session(config)
     resp = session.delete(
-        f"{BASE_URL}/entries",
+        f"{BASE_URL}/my/bookmark",
         params={"url": url},
         timeout=DEFAULT_TIMEOUT,
     )
@@ -196,7 +225,7 @@ def delete_bookmark(config: Config, url: str) -> None:
         raise APIError(f"Bookmark not found: {url}", status_code=404)
     if not (200 <= resp.status_code < 300):
         raise APIError(
-            f"DELETE /entries failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
+            f"DELETE /my/bookmark failed: HTTP {resp.status_code}: {resp.text[:200]!r}",
             status_code=resp.status_code,
         )
 
@@ -213,13 +242,13 @@ def build_authorize_url_for_config(config: Config) -> str:
 
 __all__ = [
     "BASE_URL",
+    "COUNTS_BASE_URL",
     "MAX_TAGS",
+    "MAX_COUNTS_URLS",
     "APIError",
-    "AlreadyBookmarkedError",
     "NotAuthenticatedError",
     "add_bookmark",
     "delete_bookmark",
     "get_counts",
     "get_entry",
-    "list_bookmarks",
 ]
