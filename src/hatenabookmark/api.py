@@ -51,19 +51,6 @@ class NotAuthenticatedError(APIError):
     """Raised when an authenticated call is made without valid credentials."""
 
 
-class AlreadyBookmarkedError(APIError):
-    """Reserved for future use; the new API does not return 409.
-
-    Kept as an empty stub for backwards compatibility with code that
-    imports the symbol. The new API's POST /my/bookmark simply updates
-    the existing bookmark instead of returning a conflict.
-    """
-
-    def __init__(self, url: str) -> None:
-        super().__init__(f"URL already bookmarked: {url}", status_code=409)
-        self.url = url
-
-
 # ---------- public-ish endpoints (now require OAuth in the new API) ----------
 
 
